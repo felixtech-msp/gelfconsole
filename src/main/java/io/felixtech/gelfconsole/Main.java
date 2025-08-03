@@ -3,35 +3,41 @@ package io.felixtech.gelfconsole;
 import org.json.JSONObject;
 
 import javax.swing.*;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
+import java.io.*;
 import java.math.BigDecimal;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
 
 public final class Main {
+    private static final Map<UUID, GELFChunkBuffer> chunkBuffers = new ConcurrentHashMap<>();
+
     public static void main(String[] args) {
+        startChunkCleaner();
         try (DatagramSocket socket = new DatagramSocket(122)) {
-            System.out.println("Listening on UDP port " + 122 + "...");
-            byte[] buffer = new byte[200];
+            System.out.println("Listening on UDP port 122...");
+            byte[] buffer = new byte[8192];
 
             while (true) {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                 socket.receive(packet);
-                byte[] data = new byte[packet.getLength()];
-                System.arraycopy(packet.getData(), 0, data, 0, packet.getLength());
+                byte[] data = Arrays.copyOf(packet.getData(), packet.getLength());
 
-                String jsonStr = decompress(data);
+                String jsonStr = handleIncomingData(data);
                 if (jsonStr == null) {
-                    System.out.println("Failed to decompress or parse message.");
+                    System.out.println("!! Failed to decompress or parse message.");
                     continue;
                 }
 
@@ -48,11 +54,46 @@ public final class Main {
                 System.out.println("Message: " + jsonObject.getString("short_message"));
                 System.out.println("Class Name: " + jsonObject.getString("_ClassName"));
                 System.out.println("Method Name: " + jsonObject.getString("_MethodName"));
+                if (jsonObject.has("full_message")) {
+                    System.out.println("Full Message: \r\n" + jsonObject.getString("full_message"));
+                }
             }
         } catch (IOException ex) {
             System.err.println("IOException: " + ex.getMessage());
             JOptionPane.showMessageDialog(null, ex.getMessage(), "GELF Console", JOptionPane.ERROR_MESSAGE);
         }
+    }
+
+    private static String handleIncomingData(byte[] data) {
+        if (data.length >= 2 && data[0] == (byte) 0x1e && data[1] == (byte) 0x0f) {
+            // Chunked GELF message
+            UUID messageId = getMessageId(data);
+            int seqNum = Byte.toUnsignedInt(data[10]);
+            int totalChunks = Byte.toUnsignedInt(data[11]);
+            byte[] chunkData = Arrays.copyOfRange(data, 12, data.length);
+
+            GELFChunkBuffer buffer = chunkBuffers.computeIfAbsent(messageId, id -> new GELFChunkBuffer(totalChunks));
+            buffer.addChunk(seqNum, chunkData);
+
+            if (buffer.isComplete()) {
+                chunkBuffers.remove(messageId);
+                byte[] fullMessage = buffer.assemble();
+                return decompress(fullMessage);
+            } else {
+                return null;
+            }
+        } else {
+            // Single-packet GELF message
+            return decompress(data);
+        }
+    }
+
+    private static UUID getMessageId(byte[] data) {
+        byte[] idBytes = Arrays.copyOfRange(data, 2, 10);
+        // Pad to 16 bytes to create a UUID
+        byte[] uuidBytes = new byte[16];
+        System.arraycopy(idBytes, 0, uuidBytes, 0, idBytes.length);
+        return UUID.nameUUIDFromBytes(uuidBytes);
     }
 
     private static String decompress(byte[] data) {
@@ -79,5 +120,13 @@ public final class Main {
         }
 
         return baos.toByteArray();
+    }
+
+    private static void startChunkCleaner() {
+        ScheduledExecutorService cleaner = Executors.newSingleThreadScheduledExecutor();
+        cleaner.scheduleAtFixedRate(() -> {
+            long now = System.currentTimeMillis();
+            chunkBuffers.entrySet().removeIf(entry -> now - entry.getValue().getLastUpdated() > 10000);
+        }, 10, 10, TimeUnit.SECONDS);
     }
 }
